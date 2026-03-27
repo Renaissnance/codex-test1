@@ -1,90 +1,132 @@
 #!/usr/bin/env python3
 # coding=utf-8
 
-from ultralytics import YOLO
-import cv2
+from pathlib import Path
+import signal
+import sys
 import time
+
+import cv2
 import torch
-import os
+from ultralytics import YOLO
 
 # ================== 配置 ==================
 MODEL_PATH = "/home/wzc/yolo_iamge/package-seg/runs/package_seg_best/weights/best.engine"
 VIDEO_PATH = "/home/wzc/yolo_iamge/video/package3.mp4"
-SAVE_PATH  = "/home/wzc/yolo_iamge/package3-result.mp4"
+SAVE_PATH = "/home/wzc/yolo_iamge/package3-result.mp4"
 
 CONF_THRES = 0.2
 PACKAGE_CLASS_ID = 0
 DEVICE = 0
+DEFAULT_FPS = 25.0
+WINDOW_NAME = "TensorRT-SEG"
 
-# ================== 加载 TensorRT 模型 ==================
-print("[加载 TensorRT engine]")
-model = YOLO(
-    MODEL_PATH,
-    task="segment"   # ✅ TensorRT 必须显式指定
-)
+cap = None
+writer = None
 
-# ================== 打开视频 ==================
-cap = cv2.VideoCapture(VIDEO_PATH)
-if not cap.isOpened():
-    raise RuntimeError(f"无法打开视频: {VIDEO_PATH}")
 
-w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-fps_in = cap.get(cv2.CAP_PROP_FPS)
+def release_resources():
+    global cap, writer
+    if cap is not None:
+        cap.release()
+        cap = None
+    if writer is not None:
+        writer.release()
+        writer = None
 
-# ================== 保存视频 ==================
-os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
-fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-writer = cv2.VideoWriter(SAVE_PATH, fourcc, fps_in, (w, h))
 
-# ================== FPS ==================
-prev_time = time.time()
+def signal_handler(sig, frame):
+    print("\n检测到退出信号，正在安全关闭...")
+    release_resources()
+    cv2.destroyAllWindows()
+    sys.exit(0)
 
-print("[开始 TensorRT 视频推理]")
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
+def main():
+    global cap, writer
 
-    # TensorRT 单帧推理（⚠️ 关键）
-    results = model.predict(
-        source=frame,
-        conf=CONF_THRES,
-        classes=[PACKAGE_CLASS_ID],
-        device=DEVICE,
-        verbose=False
-    )
+    model_path = Path(MODEL_PATH)
+    video_path = Path(VIDEO_PATH)
+    save_path = Path(SAVE_PATH)
 
-    # 渲染
-    annotated = results[0].plot()
+    if not model_path.exists():
+        raise FileNotFoundError(f"模型文件不存在: {model_path}")
+    if not video_path.exists():
+        raise FileNotFoundError(f"视频文件不存在: {video_path}")
 
-    # FPS
-    curr_time = time.time()
-    fps = 1.0 / (curr_time - prev_time)
-    prev_time = curr_time
+    print("[加载 TensorRT engine]")
+    model = YOLO(str(model_path), task="segment")
 
-    cv2.putText(
-        annotated,
-        f"FPS: {fps:.2f}",
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1.0,
-        (0, 255, 0),
-        2
-    )
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频: {video_path}")
 
-    cv2.imshow("TensorRT-SEG", annotated)
-    writer.write(annotated)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps_in = cap.get(cv2.CAP_PROP_FPS)
+    fps_out = fps_in if fps_in and fps_in > 0 else DEFAULT_FPS
 
-    torch.cuda.empty_cache()
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(save_path), fourcc, fps_out, (width, height))
+    if not writer.isOpened():
+        raise RuntimeError(f"无法创建输出视频: {save_path}")
 
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    prev_time = time.time()
 
-cap.release()
-writer.release()
-cv2.destroyAllWindows()
+    print("[开始 TensorRT 视频推理]")
 
-print("TensorRT 视频推理完成，结果保存到:", SAVE_PATH)
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
+        results = model.predict(
+            source=frame,
+            conf=CONF_THRES,
+            classes=[PACKAGE_CLASS_ID],
+            device=DEVICE,
+            verbose=False,
+        )
+
+        annotated = results[0].plot()
+
+        curr_time = time.time()
+        delta = curr_time - prev_time
+        fps = 1.0 / delta if delta > 0 else 0.0
+        prev_time = curr_time
+
+        cv2.putText(
+            annotated,
+            f"FPS: {fps:.2f}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (0, 255, 0),
+            2,
+        )
+
+        cv2.imshow(WINDOW_NAME, annotated)
+        writer.write(annotated)
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            print("用户中断视频处理")
+            break
+
+    if DEVICE != "cpu" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    print(f"TensorRT 视频推理完成，结果保存到: {save_path}")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal_handler)
+    try:
+        main()
+    except Exception as exc:
+        print(f"运行失败: {exc}")
+        sys.exit(1)
+    finally:
+        release_resources()
+        cv2.destroyAllWindows()
